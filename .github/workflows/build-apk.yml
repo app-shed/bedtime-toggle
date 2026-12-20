@@ -48,9 +48,59 @@ jobs:
           unzip -q bedtime-toggle-source.zip -d project
           # Maven Central's standard endpoint can rate-limit shared CI runners.
           sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }|g' project/settings.gradle.kts
-          "$RUNNER_TEMP/gradle-8.10.2/bin/gradle" -p project assembleDebug --no-daemon --max-workers=2
-          cp project/app/build/outputs/apk/debug/app-debug.apk BedtimeToggle.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose BedtimeToggle.apk
+          "$RUNNER_TEMP/gradle-8.10.2/bin/gradle" -p project assembleRelease --no-daemon --max-workers=2
+          cp project/app/build/outputs/apk/release/app-release-unsigned.apk BedtimeToggle-unsigned.apk
+      - name: Save unsigned APK for signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: BedtimeToggle-unsigned
+          path: BedtimeToggle-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    # Use a fresh runner: the uploaded Android project never gets the signing secrets.
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Get unsigned APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: BedtimeToggle-unsigned
+      - name: Prepare Android signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_HOME"
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" 'build-tools;35.0.0'
+          fi
+      - name: Sign and check APK
+        env:
+          BEDTIME_SIGNING_KEYSTORE_B64: ${{ secrets.BEDTIME_SIGNING_KEYSTORE_B64 }}
+          BEDTIME_SIGNING_PASSWORD: ${{ secrets.BEDTIME_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$BEDTIME_SIGNING_KEYSTORE_B64" && test -n "$BEDTIME_SIGNING_PASSWORD" || {
+            echo 'Bedtime Toggle repository signing secrets are missing.' >&2
+            exit 1
+          }
+          keystore="$(mktemp "$RUNNER_TEMP/bedtime-signing.XXXXXX")"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$BEDTIME_SIGNING_KEYSTORE_B64" | base64 --decode > "$keystore"
+          unset BEDTIME_SIGNING_KEYSTORE_B64
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias bedtime-toggle \
+            --ks-pass env:BEDTIME_SIGNING_PASSWORD --key-pass env:BEDTIME_SIGNING_PASSWORD \
+            --out BedtimeToggle.apk BedtimeToggle-unsigned.apk
+          unset BEDTIME_SIGNING_PASSWORD
+          verification="$("$apksigner" verify --verbose --print-certs BedtimeToggle.apk)"
+          printf '%s\n' "$verification"
+          grep -Fxq 'Number of signers: 1' <<< "$verification"
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: 34cb90410918d33502fcabe7cdacd2d2c3a9b8dfe39ecd1f1090c2656bc7d09b' <<< "$verification"
       - name: Save APK for release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -60,7 +110,7 @@ jobs:
           retention-days: 7
   publish:
     runs-on: ubuntu-24.04
-    needs: build
+    needs: sign
     permissions:
       contents: write
     steps:
@@ -75,4 +125,4 @@ jobs:
         run: |
           set -euo pipefail
           tag="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" BedtimeToggle.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Bedtime Toggle build ${GITHUB_RUN_NUMBER}" --notes 'Download BedtimeToggle.apk under Assets. This is a sideloadable debug build for Android 10 or later. It uses Android Do Not Disturb access. The Quick Settings tile and scheduling should be checked on your device.'
+          gh release create "$tag" BedtimeToggle.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Bedtime Toggle build ${GITHUB_RUN_NUMBER}" --notes 'Download BedtimeToggle.apk under Assets. This is a sideloadable release build for Android 10 or later. It uses Android Do Not Disturb access. The Quick Settings tile and scheduling should be checked on your device.'
